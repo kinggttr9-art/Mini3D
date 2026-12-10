@@ -27,6 +27,9 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          accept-android-sdk-licenses: true
 
       - name: Extract source
         run: unzip Mini3D-Android-CSharp.zip -d extracted
@@ -47,3 +50,4 @@ jobs:
         with:
           name: Mini3D-APK
           path: apk-output/*.apk
+          if-no-files-found: error
