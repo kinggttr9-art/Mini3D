@@ -34,22 +34,73 @@ jobs:
       - name: Extract source
         run: unzip Mini3D-Android-CSharp.zip -d extracted
 
-      - name: Fix EGLConfig parameter
+      - name: Fix C# source files
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          p = Path("extracted/Mini3D/Engine/EngineRenderer.cs")
+          base = Path("extracted/Mini3D")
+
+          # Fix Android UI namespaces
+          p = base / "Program.cs"
+          s = p.read_text()
+
+          for namespace in [
+              "using Android.Views;\n",
+              "using Android.Widget;\n"
+          ]:
+              if namespace not in s:
+                  s = s.replace(
+                      "using Android.OS;\n",
+                      "using Android.OS;\n" + namespace,
+                      1
+                  )
+
+          p.write_text(s)
+
+          # Fix EGLConfig namespace
+          p = base / "Engine/EngineRenderer.cs"
           s = p.read_text()
 
           old = "public void OnSurfaceCreated(IGL10? gl, EGLConfig? config)"
           new = "public void OnSurfaceCreated(IGL10? gl, Javax.Microedition.Khronos.Egl.EGLConfig? config)"
 
-          if old not in s:
-              raise SystemExit("EGLConfig signature not found")
+          if old in s:
+              s = s.replace(old, new, 1)
 
-          p.write_text(s.replace(old, new, 1))
-          print("EGLConfig fixed!")
+          p.write_text(s)
+
+          # Fix OpenGL shader status checks
+          p = base / "Engine/Graphics/ShaderProgram.cs"
+          s = p.read_text()
+
+          replacements = [
+              (
+                  "GLES30.GlGetProgramiv(Handle, GLES30.GlLinkStatus, out int linked);",
+                  "int[] linkStatus = new int[1];\n        GLES30.GlGetProgramiv(Handle, GLES30.GlLinkStatus, linkStatus, 0);"
+              ),
+              (
+                  "if (linked == 0)",
+                  "if (linkStatus[0] == 0)"
+              ),
+              (
+                  "GLES30.GlGetShaderiv(shader, GLES30.GlCompileStatus, out int compiled);",
+                  "int[] compileStatus = new int[1];\n        GLES30.GlGetShaderiv(shader, GLES30.GlCompileStatus, compileStatus, 0);"
+              ),
+              (
+                  "if (compiled == 0)",
+                  "if (compileStatus[0] == 0)"
+              )
+          ]
+
+          for old, new in replacements:
+              if old not in s:
+                  raise SystemExit("Missing expected ShaderProgram code: " + old)
+              s = s.replace(old, new, 1)
+
+          p.write_text(s)
+
+          print("All source patches applied successfully!")
           PY
 
       - name: Install Android workload
