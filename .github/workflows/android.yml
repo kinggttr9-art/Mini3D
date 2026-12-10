@@ -3,6 +3,9 @@
 # REPLACE the whole old android.yml with this file. The old one patched the C# sources with sed;
 # the sources in Mini3D-Android-CSharp.zip are now fixed at the source, so no patch steps remain.
 #
+# The Android SDK comes preinstalled on GitHub's ubuntu runners; the "Install Android SDK packages"
+# step below adds whatever API level / build-tools the project needs and accepts the licenses.
+#
 # Source layout: the workflow builds whichever it finds first
 #   1. a loose Mini3D.csproj in the repository, or
 #   2. Mini3D-Android-CSharp.zip (extracted to _src/ on the runner).
@@ -50,9 +53,6 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Locate project source
         shell: bash
         run: |
@@ -75,7 +75,7 @@ jobs:
           fi
           echo "Using project: $PROJ"
           echo "PROJECT=$PROJ" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}" >> "$GITHUB_ENV"
 
       - name: Install Android workload
         run: dotnet workload install android
