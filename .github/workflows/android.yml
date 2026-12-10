@@ -4,8 +4,9 @@
 #
 # One small patch step remains ("Patch read-only View.FitsSystemWindows assignments"): in the
 # .NET 10 Android bindings View.FitsSystemWindows is read-only (error CS0200), so assignments like
-# "view.FitsSystemWindows = true;" are rewritten to "view.SetFitsSystemWindows(true);". It does
-# nothing once the C# sources no longer contain such assignments.
+# "view.FitsSystemWindows = true;" and "new FrameLayout(this) { FitsSystemWindows = true }" are
+# rewritten to use "SetFitsSystemWindows(true)". It does nothing once the C# sources no longer
+# contain such assignments.
 #
 # Source layout: the workflow builds whichever it finds first
 #   1. a loose Mini3D.csproj in the repository, or
@@ -54,8 +55,27 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # Use the Android SDK that is already installed on ubuntu-latest instead of android-actions/setup-android,
+      # which re-downloads command-line tools from dl.google.com on every run and fails whenever that
+      # download or the "Fetch remote repository" step hiccups. Missing SDK packages are installed later
+      # by the "Install Android SDK packages" step below.
+      - name: Setup Android SDK (preinstalled)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "::error::No preinstalled Android SDK found at $SDK"
+            exit 1
+          fi
+          echo "Using preinstalled Android SDK at $SDK"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$SDKMANAGER" ]; then
+            # Best effort: accept licences up front (the .NET step below also accepts them).
+            yes | timeout 180 "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Locate project source
         shell: bash
@@ -86,11 +106,15 @@ jobs:
         run: |
           set -euo pipefail
           SRC_DIR="$(dirname "$PROJECT")"
-          # "X.FitsSystemWindows = <expr>;"  ->  "X.SetFitsSystemWindows(<expr>);"
-          # Only plain assignments are touched: comparisons (==), Window.SetDecorFitsSystemWindows
-          # and reads of the property are left alone.
+          # Two forms are rewritten (comparisons (==), Window.SetDecorFitsSystemWindows and reads are left alone):
+          #   1. object initializer:  var v = new T(args) { FitsSystemWindows = <expr> };
+          #        ->                 var v = new T(args); v.SetFitsSystemWindows(<expr>);
+          #   2. plain assignment:    x.FitsSystemWindows = <expr>;
+          #        ->                 x.SetFitsSystemWindows(<expr>);
           find "$SRC_DIR" -name '*.cs' -not -path '*/obj/*' -not -path '*/bin/*' -print0 \
-            | xargs -0 -r sed -i -E 's/\bFitsSystemWindows[[:space:]]*=[[:space:]]*([^=;][^;]*);/SetFitsSystemWindows(\1);/g'
+            | xargs -0 -r sed -i -E \
+                -e 's/(var|[A-Za-z_][A-Za-z0-9_.<>?]*)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*new[[:space:]]+([A-Za-z_][A-Za-z0-9_.<>]*)\(([^()]*)\)[[:space:]]*\{[[:space:]]*FitsSystemWindows[[:space:]]*=[[:space:]]*([^;{}]*[^;{}[:space:]])[[:space:]]*\}[[:space:]]*;/\1 \2 = new \3(\4); \2.SetFitsSystemWindows(\5);/' \
+                -e 's/\.FitsSystemWindows[[:space:]]*=[[:space:]]*([^=;{}][^;{}]*);/.SetFitsSystemWindows(\1);/g'
           if grep -rnE --include='*.cs' --exclude-dir=obj --exclude-dir=bin '\bFitsSystemWindows[[:space:]]*=[^=]' "$SRC_DIR"; then
             echo "::warning::Some FitsSystemWindows assignments could not be rewritten automatically (see lines above); change them to SetFitsSystemWindows(...) in the source."
           else
