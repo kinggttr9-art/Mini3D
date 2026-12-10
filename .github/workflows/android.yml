@@ -1,0 +1,49 @@
+
+name: Build Mini3D APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extract source
+        run: unzip Mini3D-Android-CSharp.zip -d extracted
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Build APK
+        run: |
+          dotnet publish extracted/Mini3D/Mini3D.csproj \
+            -c Release \
+            -f net10.0-android \
+            -p:AndroidPackageFormat=apk \
+            -o apk-output
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mini3D-APK
+          path: apk-output/*.apk
