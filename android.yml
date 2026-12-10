@@ -1,0 +1,122 @@
+
+name: Build Mini3D APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          accept-android-sdk-licenses: true
+
+      - name: Extract source
+        run: unzip Mini3D-Android-CSharp.zip -d extracted
+
+      - name: Fix C# source files
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          base = Path("extracted/Mini3D")
+
+          # Fix Android UI namespaces
+          p = base / "Program.cs"
+          s = p.read_text()
+
+          for namespace in [
+              "using Android.Views;\n",
+              "using Android.Widget;\n"
+          ]:
+              if namespace not in s:
+                  s = s.replace(
+                      "using Android.OS;\n",
+                      "using Android.OS;\n" + namespace,
+                      1
+                  )
+
+          p.write_text(s)
+
+          # Fix EGLConfig namespace
+          p = base / "Engine/EngineRenderer.cs"
+          s = p.read_text()
+
+          old = "public void OnSurfaceCreated(IGL10? gl, EGLConfig? config)"
+          new = "public void OnSurfaceCreated(IGL10? gl, Javax.Microedition.Khronos.Egl.EGLConfig? config)"
+
+          if old in s:
+              s = s.replace(old, new, 1)
+
+          p.write_text(s)
+
+          # Fix OpenGL shader status checks
+          p = base / "Engine/Graphics/ShaderProgram.cs"
+          s = p.read_text()
+
+          replacements = [
+              (
+                  "GLES30.GlGetProgramiv(Handle, GLES30.GlLinkStatus, out int linked);",
+                  "int[] linkStatus = new int[1];\n        GLES30.GlGetProgramiv(Handle, GLES30.GlLinkStatus, linkStatus, 0);"
+              ),
+              (
+                  "if (linked == 0)",
+                  "if (linkStatus[0] == 0)"
+              ),
+              (
+                  "GLES30.GlGetShaderiv(shader, GLES30.GlCompileStatus, out int compiled);",
+                  "int[] compileStatus = new int[1];\n        GLES30.GlGetShaderiv(shader, GLES30.GlCompileStatus, compileStatus, 0);"
+              ),
+              (
+                  "if (compiled == 0)",
+                  "if (compileStatus[0] == 0)"
+              )
+          ]
+
+          for old, new in replacements:
+              if old not in s:
+                  raise SystemExit("Missing expected ShaderProgram code: " + old)
+              s = s.replace(old, new, 1)
+
+          p.write_text(s)
+
+          print("All source patches applied successfully!")
+          PY
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Build APK
+        run: |
+          dotnet publish extracted/Mini3D/Mini3D.csproj \
+            -c Release \
+            -f net10.0-android \
+            -p:AndroidPackageFormat=apk \
+            -o apk-output
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mini3D-APK
+          path: apk-output/*.apk
+          if-no-files-found: error
