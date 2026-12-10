@@ -1,0 +1,182 @@
+# Builds an installable, signed Mini3D APK on every push to main (or by hand via "Run workflow").
+#
+# REPLACE the whole old android.yml with this file. The old one patched the C# sources with sed;
+# the sources in Mini3D-Android-CSharp.zip are now fixed at the source, so no patch steps remain.
+#
+# Source layout: the workflow builds whichever it finds first
+#   1. a loose Mini3D.csproj in the repository, or
+#   2. Mini3D-Android-CSharp.zip (extracted to _src/ on the runner).
+
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+# "contents: write" is only used by the last step, which publishes the APK as a downloadable release.
+permissions:
+  contents: write
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  # Throw-away development signing key (created by this workflow, cached between runs so that
+  # newer builds install over older ones). Not a secret and not suitable for Google Play.
+  MINI3D_KEYSTORE_PASSWORD: "mini3d-dev-key"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Locate project source
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJ="$(find . -name Mini3D.csproj -not -path './.git/*' -not -path './_src/*' -not -path '*/obj/*' -not -path '*/bin/*' | head -n 1)"
+          if [ -z "$PROJ" ]; then
+            ZIP="$(find . -maxdepth 2 -name 'Mini3D-Android-CSharp.zip' | head -n 1)"
+            if [ -z "$ZIP" ]; then
+              echo "::error::Found neither Mini3D.csproj nor Mini3D-Android-CSharp.zip in the repository."
+              exit 1
+            fi
+            rm -rf _src && mkdir _src
+            unzip -q "$ZIP" -d _src
+            PROJ="$(find _src -name Mini3D.csproj | head -n 1)"
+            echo "Extracted $ZIP"
+          fi
+          if [ -z "$PROJ" ]; then
+            echo "::error::Mini3D.csproj not found after extracting the zip."
+            exit 1
+          fi
+          echo "Using project: $PROJ"
+          echo "PROJECT=$PROJ" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" >> "$GITHUB_ENV"
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Install Android SDK packages needed by the project
+        shell: bash
+        run: |
+          dotnet build "$PROJECT" -t:InstallAndroidDependencies -f net10.0-android \
+            "-p:AndroidSdkDirectory=$ANDROID_SDK" \
+            "-p:JavaSdkDirectory=$JAVA_HOME" \
+            -p:AcceptAndroidSDKLicenses=True
+
+      - name: Restore dev signing key from cache
+        uses: actions/cache@v4
+        with:
+          path: mini3d-dev.keystore
+          key: mini3d-dev-keystore-v1
+
+      - name: Create dev signing key (first run only)
+        shell: bash
+        run: |
+          if [ ! -f mini3d-dev.keystore ]; then
+            keytool -genkeypair -keystore mini3d-dev.keystore -alias mini3d \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$MINI3D_KEYSTORE_PASSWORD" -keypass "$MINI3D_KEYSTORE_PASSWORD" \
+              -dname "CN=Mini3D Dev, O=Mini3D, C=US"
+          fi
+
+      - name: Build APK
+        shell: bash
+        run: |
+          dotnet publish "$PROJECT" -f net10.0-android -c Release \
+            -p:AndroidPackageFormat=apk \
+            -p:AndroidKeyStore=true \
+            "-p:AndroidSigningKeyStore=$GITHUB_WORKSPACE/mini3d-dev.keystore" \
+            -p:AndroidSigningKeyAlias=mini3d \
+            -p:AndroidSigningKeyPass=env:MINI3D_KEYSTORE_PASSWORD \
+            -p:AndroidSigningStorePass=env:MINI3D_KEYSTORE_PASSWORD \
+            "-p:AndroidSdkDirectory=$ANDROID_SDK" \
+            "-p:JavaSdkDirectory=$JAVA_HOME" \
+            -p:AcceptAndroidSDKLicenses=True \
+            -nologo -v:minimal 2>&1 | tee build.log
+
+      - name: Collect APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(dirname "$PROJECT")/bin/Release"
+          APK="$(find "$OUT" -name '*-Signed.apk' | head -n 1)"
+          if [ -z "$APK" ]; then APK="$(find "$OUT" -name '*.apk' | head -n 1)"; fi
+          if [ -z "$APK" ]; then
+            echo "::error::Build finished but no .apk was produced. Files under $OUT:"
+            find "$OUT" -maxdepth 4 -type f | head -n 60
+            exit 1
+          fi
+          mkdir -p artifacts
+          cp "$APK" artifacts/Mini3D.apk
+          echo "APK: $APK -> artifacts/Mini3D.apk ($(du -h artifacts/Mini3D.apk | cut -f1))"
+
+      - name: Verify APK signature and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_SDK/build-tools/$(ls "$ANDROID_SDK/build-tools" | sort -V | tail -n 1)"
+          "$BT/apksigner" verify --verbose artifacts/Mini3D.apk
+          "$BT/aapt2" dump badging artifacts/Mini3D.apk \
+            | grep -E "^(package|sdkVersion|targetSdkVersion|uses-gl-es|native-code|launchable-activity)" || true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mini3D-apk
+          path: artifacts/Mini3D.apk
+          if-no-files-found: error
+
+      - name: Publish as "latest-apk" release (direct download, no zip wrapper)
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: Latest APK
+          body: "Automatic build of ${{ github.sha }}"
+          prerelease: true
+          files: artifacts/Mini3D.apk
+
+      - name: Summarize build errors
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Build errors"
+            echo '```'
+            grep -E "error [A-Za-z]+[0-9]+" build.log 2>/dev/null | sed -E 's#^.*/(Mini3D|_src)/##' | sort -u | head -n 60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
