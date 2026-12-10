@@ -1,10 +1,11 @@
 # Builds an installable, signed Mini3D APK on every push to main (or by hand via "Run workflow").
 #
-# REPLACE the whole old android.yml with this file. The old one patched the C# sources with sed;
-# the sources in Mini3D-Android-CSharp.zip are now fixed at the source, so no patch steps remain.
+# REPLACE the whole old android.yml with this file.
 #
-# The Android SDK comes preinstalled on GitHub's ubuntu runners; the "Install Android SDK packages"
-# step below adds whatever API level / build-tools the project needs and accepts the licenses.
+# One small patch step remains ("Patch read-only View.FitsSystemWindows assignments"): in the
+# .NET 10 Android bindings View.FitsSystemWindows is read-only (error CS0200), so assignments like
+# "view.FitsSystemWindows = true;" are rewritten to "view.SetFitsSystemWindows(true);". It does
+# nothing once the C# sources no longer contain such assignments.
 #
 # Source layout: the workflow builds whichever it finds first
 #   1. a loose Mini3D.csproj in the repository, or
@@ -53,6 +54,9 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Locate project source
         shell: bash
         run: |
@@ -75,7 +79,23 @@ jobs:
           fi
           echo "Using project: $PROJ"
           echo "PROJECT=$PROJ" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" >> "$GITHUB_ENV"
+
+      - name: Patch read-only View.FitsSystemWindows assignments
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC_DIR="$(dirname "$PROJECT")"
+          # "X.FitsSystemWindows = <expr>;"  ->  "X.SetFitsSystemWindows(<expr>);"
+          # Only plain assignments are touched: comparisons (==), Window.SetDecorFitsSystemWindows
+          # and reads of the property are left alone.
+          find "$SRC_DIR" -name '*.cs' -not -path '*/obj/*' -not -path '*/bin/*' -print0 \
+            | xargs -0 -r sed -i -E 's/\bFitsSystemWindows[[:space:]]*=[[:space:]]*([^=;][^;]*);/SetFitsSystemWindows(\1);/g'
+          if grep -rnE --include='*.cs' --exclude-dir=obj --exclude-dir=bin '\bFitsSystemWindows[[:space:]]*=[^=]' "$SRC_DIR"; then
+            echo "::warning::Some FitsSystemWindows assignments could not be rewritten automatically (see lines above); change them to SetFitsSystemWindows(...) in the source."
+          else
+            echo "No read-only FitsSystemWindows assignments left."
+          fi
 
       - name: Install Android workload
         run: dotnet workload install android
